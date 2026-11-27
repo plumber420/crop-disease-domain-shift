@@ -37,11 +37,53 @@ from src.dataset import (
     build_dataloaders,
     SoftTargetCrossEntropy,
 )
+from src.augmentations import generate_synthetic_bg_preview
 from src.models import (
     build_model,
     get_parameter_groups,
 )
 from data.dataset_mapping import get_canonical_class_list
+
+
+def compute_smoothed_class_weights(
+    train_dataset: torch.utils.data.Dataset,
+    num_classes: int,
+    class_names: list,
+    max_weight: float = 5.0,
+) -> torch.Tensor:
+    """
+    Computes smoothed square-root inverse-frequency class weights capped at `max_weight`
+    and normalized to unit mean across present classes, preventing extreme tail classes
+    (e.g., tomato_spider_mites N=1) from destabilizing gradients.
+    """
+    counts = np.zeros(num_classes, dtype=np.float64)
+    if hasattr(train_dataset, "samples"):
+        for _, class_id, _ in train_dataset.samples:
+            counts[class_id] += 1.0
+    elif hasattr(train_dataset, "indices") and hasattr(train_dataset, "dataset"):
+        base_samples = train_dataset.dataset.samples
+        for idx in train_dataset.indices:
+            _, class_id, _ = base_samples[idx]
+            counts[class_id] += 1.0
+
+    total = counts.sum()
+    active = counts > 0
+    num_active = max(int(active.sum()), 1)
+
+    weights = np.ones(num_classes, dtype=np.float32)
+    if total > 0:
+        raw = np.zeros(num_classes, dtype=np.float64)
+        raw[active] = np.sqrt(total / (num_active * counts[active]))
+        raw[active] = np.minimum(raw[active], max_weight)
+        mean_pos = raw[active].mean()
+        if mean_pos > 0:
+            raw[active] = raw[active] / mean_pos
+        weights = raw.astype(np.float32)
+
+    print("[INFO] Smoothed class weights (--class_weighted_loss):")
+    for idx, cname in enumerate(class_names):
+        print(f"       [{idx:02d}] {cname:<32} count={int(counts[idx]):<5} weight={weights[idx]:.3f}")
+    return torch.tensor(weights, dtype=torch.float32)
 
 
 def set_seed(seed: int = 42):
@@ -174,36 +216,42 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Train Crop Disease Classifier on VSC Cluster.")
     
     # Dataset and paths
-    parser.add_argument("--pv_dir", type=str, default="data/PlantVillage", help="Path to PlantVillage root directory")
-    parser.add_argument("--pd_dir", type=str, default="data/PlantDoc", help="Path to PlantDoc root directory (optional validation tracking)")
-    parser.add_argument("--split_manifest", type=str, default="data/dataset_splits.json", help="Path to persistent dataset split manifest JSON")
-    parser.add_argument("--output_dir", type=str, default="experiments/outputs", help="Directory to save logs and checkpoints")
-    parser.add_argument("--experiment_name", type=str, default="resnet50_baseline", help="Unique identifier for experiment")
+    parser.add_argument("--pv_dir", "--pv-dir", type=str, default="data/PlantVillage", help="Path to PlantVillage root directory")
+    parser.add_argument("--pd_dir", "--pd-dir", type=str, default="data/PlantDoc", help="Path to PlantDoc root directory (optional validation tracking)")
+    parser.add_argument("--split_manifest", "--split-manifest", type=str, default="data/dataset_splits.json", help="Path to persistent PlantVillage split manifest JSON")
+    parser.add_argument("--pd_split_manifest", "--pd-split-manifest", type=str, default="data/plantdoc_splits.json", help="Path to persistent PlantDoc split manifest JSON")
+    parser.add_argument("--dataset_mode", "--dataset-mode", type=str, default="lab", choices=["lab", "field", "bg_augmented_lab"], help="Dataset regime: lab (PlantVillage), field (PlantDoc), or bg_augmented_lab (PlantVillage + synthetic field background)")
+    parser.add_argument("--output_dir", "--output-dir", type=str, default="experiments/outputs", help="Directory to save logs and checkpoints")
+    parser.add_argument("--experiment_name", "--experiment-name", type=str, default="resnet50_baseline", help="Unique identifier for experiment")
     
     # Model architecture
-    parser.add_argument("--model_name", type=str, default="resnet50", choices=["resnet50", "swin_t"], help="Model backbone")
+    parser.add_argument("--model_name", "--model-name", type=str, default="resnet50", choices=["resnet50", "swin_t"], help="Model backbone")
     parser.add_argument("--pretrained", action=argparse.BooleanOptionalAction, default=True, help="Use ImageNet-1K pretrained weights (use --no-pretrained to train from scratch)")
     parser.add_argument("--dropout", type=float, default=0.2, help="Dropout probability")
     
     # Training hyperparameters
     parser.add_argument("--epochs", type=int, default=30, help="Total number of epochs")
-    parser.add_argument("--batch_size", type=int, default=32, help="Batch size per GPU")
+    parser.add_argument("--batch_size", "--batch-size", type=int, default=32, help="Batch size per GPU")
     parser.add_argument("--lr", type=float, default=1e-4, help="Base learning rate for backbone")
-    parser.add_argument("--head_lr_mult", type=float, default=5.0, help="Learning rate multiplier for new classification head")
-    parser.add_argument("--weight_decay", type=float, default=1e-2, help="Weight decay for AdamW")
-    parser.add_argument("--warmup_epochs", type=int, default=3, help="Linear warmup epochs")
+    parser.add_argument("--head_lr_mult", "--head-lr-mult", type=float, default=5.0, help="Learning rate multiplier for new classification head")
+    parser.add_argument("--weight_decay", "--weight-decay", type=float, default=1e-2, help="Weight decay for AdamW")
+    parser.add_argument("--warmup_epochs", "--warmup-epochs", type=int, default=3, help="Linear warmup epochs")
     
     # Data Augmentation & Regularization
-    parser.add_argument("--use_cutmix_mixup", action="store_true", help="Enable CutMix & MixUp regularization")
-    parser.add_argument("--mixup_alpha", type=float, default=0.8, help="MixUp Beta alpha")
-    parser.add_argument("--cutmix_alpha", type=float, default=1.0, help="CutMix Beta alpha")
-    parser.add_argument("--heavy_aug", action="store_true", help="Enable field-simulating distortions")
-    parser.add_argument("--label_smoothing", type=float, default=0.0, help="Label smoothing factor")
+    parser.add_argument("--use_cutmix_mixup", "--use-cutmix-mixup", action="store_true", help="Enable CutMix & MixUp regularization")
+    parser.add_argument("--mixup_alpha", "--mixup-alpha", type=float, default=0.8, help="MixUp Beta alpha")
+    parser.add_argument("--cutmix_alpha", "--cutmix-alpha", type=float, default=1.0, help="CutMix Beta alpha")
+    parser.add_argument("--heavy_aug", "--heavy-aug", action="store_true", help="Enable field-simulating distortions")
+    parser.add_argument("--label_smoothing", "--label-smoothing", type=float, default=0.0, help="Label smoothing factor")
+    parser.add_argument("--class_weighted_loss", "--class-weighted-loss", action="store_true", help="Use smoothed inverse-frequency class weights in loss")
+    parser.add_argument("--bg_aug_prob", "--bg-aug-prob", type=float, default=0.90, help="Probability of synthetic background replacement when dataset_mode=bg_augmented_lab")
+    parser.add_argument("--preview_augs", "--preview-augs", action="store_true", help="Generate 4x3 synthetic background preview grid before training")
     
     # Hardware & Environment
-    parser.add_argument("--num_workers", type=int, default=4, help="DataLoader subprocesses")
-    parser.add_argument("--no_amp", action="store_true", help="Disable Automatic Mixed Precision (AMP)")
+    parser.add_argument("--num_workers", "--num-workers", type=int, default=4, help="DataLoader subprocesses")
+    parser.add_argument("--no_amp", "--no-amp", action="store_true", help="Disable Automatic Mixed Precision (AMP)")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for reproducibility")
+    parser.add_argument("--init_checkpoint", "--init-checkpoint", type=str, default="", help="Path to pretrained domain checkpoint (.pt) for fresh fine-tuning")
     parser.add_argument("--resume", type=str, default="", help="Path to checkpoint to resume training")
 
     return parser.parse_args()
@@ -230,46 +278,89 @@ def main():
 
     print("=" * 80)
     print(f" EXPERIMENT: {args.experiment_name}")
+    print(f" Mode:       {args.dataset_mode} | Class-Weighted Loss: {args.class_weighted_loss}")
     print(f" Model:      {args.model_name.upper()} | Pretrained: {args.pretrained}")
+    if args.init_checkpoint:
+        print(f" Init Ckpt:  {args.init_checkpoint}")
     print(f" Regularizer CutMix/MixUp: {args.use_cutmix_mixup} (MixUp={args.mixup_alpha}, CutMix={args.cutmix_alpha})")
     print(f" Device:     {device} ({torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'})")
     print(f" Output dir: {exp_dir}")
     print("=" * 80)
+
+    if args.preview_augs:
+        generate_synthetic_bg_preview(
+            pv_dir=args.pv_dir,
+            split_manifest=args.split_manifest,
+            output_path="experiments/aug_preview/synthetic_bg_samples.png",
+            seed=args.seed,
+        )
 
     # 1. Build DataLoaders
     loaders = build_dataloaders(
         pv_dir=args.pv_dir,
         pd_dir=args.pd_dir if args.pd_dir else None,
         split_manifest_path=args.split_manifest,
+        pd_split_manifest_path=args.pd_split_manifest,
+        dataset_mode=args.dataset_mode,
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         use_cutmix_mixup=args.use_cutmix_mixup,
         mixup_alpha=args.mixup_alpha,
         cutmix_alpha=args.cutmix_alpha,
         heavy_aug=args.heavy_aug,
+        bg_aug_prob=args.bg_aug_prob,
         seed=args.seed,
     )
     
     train_loader = loaders["train_loader"]
     val_loader = loaders["val_loader"]
     test_pd_loader = loaders["test_pd_loader"]
+    train_dataset = loaders["train_dataset"]
     num_classes = loaders["num_classes"]
     class_names = loaders["class_names"]
 
-    # 2. Build Model
+    # 2. Build Model (avoid redundant network weight download when loading init_checkpoint)
+    use_imagenet_pretrained = args.pretrained and not bool(args.init_checkpoint)
     model = build_model(
         model_name=args.model_name,
         num_classes=num_classes,
-        pretrained=args.pretrained,
+        pretrained=use_imagenet_pretrained,
         dropout=args.dropout,
     )
     model.to(device)
 
-    # 3. Criterion
+    # Initialize from existing domain checkpoint (for fine-tuning) if requested
+    if args.init_checkpoint and not (args.resume and Path(args.resume).exists()):
+        init_ckpt_path = Path(os.path.expandvars(os.path.expanduser(args.init_checkpoint)))
+        if not init_ckpt_path.is_file():
+            raise FileNotFoundError(f"Initial checkpoint not found: {init_ckpt_path}")
+        print(f"[INFO] Loading initial weights for fine-tuning from: {init_ckpt_path}")
+        init_ckpt = torch.load(init_ckpt_path, map_location=device)
+        ckpt_classes = init_ckpt.get("class_names")
+        if ckpt_classes is not None and ckpt_classes != class_names:
+            raise ValueError(
+                f"Class mismatch between init checkpoint ({len(ckpt_classes)} classes) "
+                f"and active dataset ({len(class_names)} classes)."
+            )
+        ckpt_arch = init_ckpt.get("model_name") or init_ckpt.get("config", {}).get("model_name")
+        if ckpt_arch and ckpt_arch != args.model_name:
+            print(f"[WARN] Init checkpoint architecture '{ckpt_arch}' differs from --model_name '{args.model_name}'.")
+        model.load_state_dict(init_ckpt["model_state_dict"])
+        print(f"[INFO] Loaded weights from epoch {init_ckpt.get('epoch', '?')} (Val F1={init_ckpt.get('best_val_f1', 0.0):.4f})")
+
+    # 3. Criterion (with optional smoothed class weights)
+    class_weights = None
+    if args.class_weighted_loss:
+        class_weights = compute_smoothed_class_weights(
+            train_dataset=train_dataset,
+            num_classes=num_classes,
+            class_names=class_names,
+        ).to(device)
+
     if args.use_cutmix_mixup:
-        criterion = SoftTargetCrossEntropy()
+        criterion = SoftTargetCrossEntropy(weight=class_weights)
     else:
-        criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
+        criterion = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=args.label_smoothing)
 
     # 4. Optimizer with differential LR
     param_groups = get_parameter_groups(
@@ -393,11 +484,12 @@ def main():
         # Always save last checkpoint for SLURM preemption safety
         torch.save(ckpt_state, checkpoints_dir / "last_checkpoint.pt")
 
-        # Save best model if validation Macro F1 improved
-        if val_res["f1_macro"] > best_val_f1:
-            best_val_f1 = val_res["f1_macro"]
+        # Save best model if validation Macro F1 improved (or no best checkpoint yet)
+        best_ckpt_file = checkpoints_dir / "best_checkpoint.pt"
+        if val_res["f1_macro"] > best_val_f1 or not best_ckpt_file.exists():
+            best_val_f1 = max(best_val_f1, val_res["f1_macro"])
             ckpt_state["best_val_f1"] = best_val_f1
-            torch.save(ckpt_state, checkpoints_dir / "best_checkpoint.pt")
+            torch.save(ckpt_state, best_ckpt_file)
             print(f"  --> Saved new best model checkpoint (Val Macro F1: {best_val_f1:.4f})")
 
     print("\n" + "=" * 80)

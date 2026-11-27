@@ -127,6 +127,10 @@ Thumbs.db
 !experiments/evaluation_results/**
 !experiments/gradcam_analysis/
 !experiments/gradcam_analysis/**
+!experiments/paper_assets/
+!experiments/paper_assets/**
+!experiments/aug_preview/
+!experiments/aug_preview/**
 !experiments/**/*.png
 !experiments/**/*.json
 !experiments/**/*.csv

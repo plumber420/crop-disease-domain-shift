@@ -59,6 +59,7 @@ from src.dataset import (
     MappedCropDataset,
     get_transforms,
     get_or_create_dataset_splits,
+    get_or_create_plantdoc_splits,
     IMAGENET_MEAN,
     IMAGENET_STD,
     VALID_EXTENSIONS,
@@ -375,12 +376,14 @@ def process_domain_samples(
     num_samples: int = 6,
     num_metric_samples: int = 100,
     split_manifest: str = "data/dataset_splits.json",
+    pd_split_manifest: str = "data/plantdoc_splits.json",
     device: torch.device = torch.device("cpu"),
 ):
     """
     Samples images from a domain (strictly from held-out test_pv for PlantVillage and
-    filtered to active shared classes), generates Grad-CAM visualizations, and exports
-    aggregated quantitative shortcut metrics to JSON.
+    pd_test for PlantDoc when pd_split_manifest is configured, filtered to active shared
+    classes), generates Grad-CAM visualizations, and exports aggregated quantitative
+    shortcut metrics to JSON.
     """
     dataset_path = Path(os.path.expandvars(os.path.expanduser(dataset_dir)))
     if not dataset_path.exists():
@@ -404,14 +407,28 @@ def process_domain_samples(
             if canon and canon in allowed_set:
                 valid_samples.append((img_path, canon))
     else:
-        all_img_paths = [
-            p for p in dataset_path.rglob("*")
-            if p.is_file() and p.suffix.lower() in VALID_EXTENSIONS
-        ]
-        for p in all_img_paths:
-            canon = resolve_folder_to_canonical(p.parent.name, domain=domain)
-            if canon and canon in allowed_set:
-                valid_samples.append((p, canon))
+        if pd_split_manifest:
+            pd_splits = get_or_create_plantdoc_splits(
+                pd_dir=str(dataset_path),
+                manifest_path=pd_split_manifest,
+                allowed_classes=class_names,
+            )
+            for rel_str in pd_splits.get("pd_test", []):
+                img_path = dataset_path / rel_str
+                if not img_path.is_file():
+                    continue
+                canon = resolve_folder_to_canonical(img_path.parent.name, domain="pd")
+                if canon and canon in allowed_set:
+                    valid_samples.append((img_path, canon))
+        else:
+            all_img_paths = [
+                p for p in dataset_path.rglob("*")
+                if p.is_file() and p.suffix.lower() in VALID_EXTENSIONS
+            ]
+            for p in all_img_paths:
+                canon = resolve_folder_to_canonical(p.parent.name, domain=domain)
+                if canon and canon in allowed_set:
+                    valid_samples.append((p, canon))
 
     if not valid_samples:
         print(f"[WARN] No valid images matching active classes found in {dataset_dir}")
@@ -489,14 +506,15 @@ def process_domain_samples(
 def parse_args():
     parser = argparse.ArgumentParser(description="Run Grad-CAM Explainability & Shortcut Learning Analysis.")
     parser.add_argument("--checkpoint", type=str, required=True, help="Path to model checkpoint (.pt)")
-    parser.add_argument("--model_name", type=str, default="resnet50", choices=["resnet50", "swin_t"], help="Architecture ('resnet50' or 'swin_t')")
-    parser.add_argument("--pv_dir", type=str, default="data/PlantVillage", help="Path to PlantVillage directory (Lab domain)")
-    parser.add_argument("--pd_dir", type=str, default="data/PlantDoc", help="Path to PlantDoc directory (Field domain)")
-    parser.add_argument("--split_manifest", type=str, default="data/dataset_splits.json", help="Path to persistent dataset split manifest JSON")
-    parser.add_argument("--image_path", type=str, default="", help="Optional single image path for targeted attribution")
-    parser.add_argument("--output_dir", type=str, default="experiments/gradcam_analysis", help="Directory to save visual explanations")
-    parser.add_argument("--num_samples", type=int, default=6, help="Number of random samples to visualize per domain")
-    parser.add_argument("--num_metric_samples", type=int, default=100, help="Number of samples per domain for aggregate shortcut metrics summary")
+    parser.add_argument("--model_name", "--model-name", type=str, default="resnet50", choices=["resnet50", "swin_t"], help="Architecture ('resnet50' or 'swin_t')")
+    parser.add_argument("--pv_dir", "--pv-dir", type=str, default="data/PlantVillage", help="Path to PlantVillage directory (Lab domain)")
+    parser.add_argument("--pd_dir", "--pd-dir", type=str, default="data/PlantDoc", help="Path to PlantDoc directory (Field domain)")
+    parser.add_argument("--split_manifest", "--split-manifest", type=str, default="data/dataset_splits.json", help="Path to persistent PlantVillage split manifest JSON")
+    parser.add_argument("--pd_split_manifest", "--pd-split-manifest", type=str, default="data/plantdoc_splits.json", help="Path to persistent PlantDoc split manifest JSON (set empty to scan all images)")
+    parser.add_argument("--image_path", "--image-path", type=str, default="", help="Optional single image path for targeted attribution")
+    parser.add_argument("--output_dir", "--output-dir", type=str, default="experiments/gradcam_analysis", help="Directory to save visual explanations")
+    parser.add_argument("--num_samples", "--num-samples", type=int, default=6, help="Number of random samples to visualize per domain")
+    parser.add_argument("--num_metric_samples", "--num-metric-samples", type=int, default=100, help="Number of samples per domain for aggregate shortcut metrics summary")
     return parser.parse_args()
 
 
@@ -604,6 +622,7 @@ def main():
             num_samples=args.num_samples,
             num_metric_samples=args.num_metric_samples,
             split_manifest=args.split_manifest,
+            pd_split_manifest=args.pd_split_manifest,
             device=device,
         )
 
@@ -624,6 +643,7 @@ def main():
             num_samples=args.num_samples,
             num_metric_samples=args.num_metric_samples,
             split_manifest=args.split_manifest,
+            pd_split_manifest=args.pd_split_manifest,
             device=device,
         )
 

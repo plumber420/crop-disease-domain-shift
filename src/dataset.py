@@ -21,6 +21,7 @@ import sys
 import json
 import math
 import random
+import argparse
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Callable, Any, Union
 
@@ -45,6 +46,7 @@ from data.dataset_mapping import (
     resolve_folder_to_canonical,
     CANONICAL_MAPPING,
 )
+from src.augmentations import SyntheticBackgroundReplacement
 
 # Standard ImageNet normalization statistics
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
@@ -55,7 +57,9 @@ VALID_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".JPG", ".JPEG", "
 def get_transforms(
     img_size: int = 224, 
     is_training: bool = True, 
-    heavy_aug: bool = False
+    heavy_aug: bool = False,
+    use_synthetic_bg: bool = False,
+    bg_aug_prob: float = 0.90,
 ) -> transforms.Compose:
     """
     Constructs image transform pipeline for training or evaluation.
@@ -64,16 +68,35 @@ def get_transforms(
         img_size: Target square image dimension (default 224 for ResNet/Swin).
         is_training: If True, apply stochastic data augmentations.
         heavy_aug: If True, include additional field-simulating distortions (blur, affine, perspective).
+        use_synthetic_bg: If True (during training), composite segmented leaves onto
+            procedural agricultural field backgrounds with photometric/scale jitter.
+        bg_aug_prob: Probability of applying synthetic background replacement.
     """
     if is_training:
-        transform_list = [
-            transforms.Resize((img_size + 32, img_size + 32)),
-            transforms.RandomResizedCrop(img_size, scale=(0.75, 1.0), ratio=(0.85, 1.15)),
-            transforms.RandomHorizontalFlip(p=0.5),
-            transforms.RandomVerticalFlip(p=0.3),
-            transforms.RandomRotation(degrees=20),
-            transforms.ColorJitter(brightness=0.25, contrast=0.25, saturation=0.25, hue=0.1),
-        ]
+        if use_synthetic_bg:
+            transform_list = [
+                transforms.Resize((img_size + 32, img_size + 32)),
+                SyntheticBackgroundReplacement(
+                    p=bg_aug_prob,
+                    scale_crop_range=(0.5, 1.0),
+                    leaf_scale_range=(0.65, 1.0),
+                    blur_prob=0.35,
+                ),
+                transforms.RandomRotation(degrees=15),
+                transforms.RandomHorizontalFlip(p=0.5),
+                transforms.RandomVerticalFlip(p=0.3),
+                transforms.RandomResizedCrop(img_size, scale=(0.68, 0.82), ratio=(0.90, 1.10)),
+                ,
+            ]
+        else:
+            transform_list = [
+                transforms.Resize((img_size + 32, img_size + 32)),
+                transforms.RandomResizedCrop(img_size, scale=(0.75, 1.0), ratio=(0.85, 1.15)),
+                transforms.RandomHorizontalFlip(p=0.5),
+                transforms.RandomVerticalFlip(p=0.3),
+                transforms.RandomRotation(degrees=20),
+                transforms.ColorJitter(brightness=0.25, contrast=0.25, saturation=0.25, hue=0.1),
+            ]
         
         if heavy_aug:
             # Additional distortions to simulate outdoor field variability
@@ -324,6 +347,287 @@ def get_or_create_dataset_splits(
     return splits
 
 
+def resolve_active_classes(
+    pv_dir: Optional[str] = None,
+    pd_dir: Optional[str] = None,
+    pv_manifest_path: Optional[str] = "data/dataset_splits.json",
+) -> List[str]:
+    """
+    Resolves the canonical active class list (13 overlapping classes):
+    1. If both pv_dir and pd_dir exist on disk, computes active common classes directly.
+    2. Otherwise falls back to metadata.active_classes in pv_manifest_path if present.
+    3. Otherwise returns the full canonical class list.
+    """
+    pv_ok = bool(pv_dir) and Path(os.path.expandvars(os.path.expanduser(str(pv_dir)))).exists()
+    pd_ok = bool(pd_dir) and Path(os.path.expandvars(os.path.expanduser(str(pd_dir)))).exists()
+    if pv_ok and pd_ok:
+        active = get_active_common_classes(str(pv_dir), str(pd_dir))
+        if active:
+            return active
+
+    if pv_manifest_path:
+        manifest_p = Path(os.path.expandvars(os.path.expanduser(str(pv_manifest_path))))
+        if not manifest_p.is_file():
+            manifest_p = repo_root / pv_manifest_path
+        if manifest_p.is_file():
+            try:
+                with open(manifest_p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                classes = data.get("metadata", {}).get("active_classes")
+                if classes:
+                    return sorted(set(classes))
+            except Exception:
+                pass
+
+    return get_canonical_class_list()
+
+
+def _split_small_class(
+    paths: List[str],
+    rng: random.Random,
+    train_ratio: float = 0.70,
+    val_ratio: float = 0.15,
+) -> Tuple[List[str], List[str], List[str]]:
+    """
+    Custom deterministic per-class splitter that safely handles rare classes (N < 3)
+    without raising sklearn's stratify ValueError:
+      - N == 0: ([], [], [])
+      - N == 1: (1 in train, 0 in val, 0 in test)
+      - N == 2: (1 in train, 0 in val, 1 in test)
+      - N >= 3: stratified split guaranteeing >=1 sample in train, val, and test.
+    """
+    items = sorted(paths)
+    rng.shuffle(items)
+    n = len(items)
+    if n == 0:
+        return [], [], []
+    if n == 1:
+        return [items[0]], [], []
+    if n == 2:
+        return [items[0]], [], [items[1]]
+
+    n_val = max(1, int(round(n * val_ratio)))
+    test_ratio = max(0.0, 1.0 - train_ratio - val_ratio)
+    n_test = max(1, int(round(n * test_ratio)))
+
+    while n_val + n_test >= n:
+        if n_val >= n_test and n_val > 1:
+            n_val -= 1
+        elif n_test > 1:
+            n_test -= 1
+        else:
+            break
+
+    n_train = n - n_val - n_test
+    return (
+        items[:n_train],
+        items[n_train:n_train + n_val],
+        items[n_train + n_val:],
+    )
+
+
+def get_or_create_plantdoc_splits(
+    pd_dir: Union[str, Path],
+    manifest_path: Union[str, Path] = "data/plantdoc_splits.json",
+    val_ratio_from_train: float = 0.15,
+    seed: int = 42,
+    allowed_classes: Optional[List[str]] = None,
+    force_recreate: bool = False,
+) -> Dict[str, Any]:
+    """
+    Creates or loads a leak-free, deterministic 13-class split manifest for PlantDoc
+    saved at `manifest_path` with keys `pd_train`, `pd_val`, `pd_test`.
+
+    Layout handling:
+    - Native `train/` and `test/` folders on disk: preserves native `test/` as `pd_test`
+      and deterministically splits `train/` into `pd_train` / `pd_val` (85%/15%).
+      For rare classes with total N < 3 (e.g., tomato_spider_mites N=2 in train/ only),
+      safely allocates 1 to `pd_train` and 1 to `pd_test`.
+    - Unified class-folder layout: performs deterministic stratified 70/15/15 split
+      per class with the same rare-class N < 3 safeguard.
+    """
+    pd_path = Path(os.path.expandvars(os.path.expanduser(str(pd_dir)))).resolve()
+    manifest_file = Path(os.path.expandvars(os.path.expanduser(str(manifest_path)))).resolve()
+    expected_classes = (
+        sorted(set(allowed_classes))
+        if allowed_classes is not None
+        else resolve_active_classes(pd_dir=str(pd_path))
+    )
+
+    if manifest_file.exists() and not force_recreate:
+        try:
+            with open(manifest_file, "r", encoding="utf-8") as f:
+                splits = json.load(f)
+            manifest_classes = splits.get("metadata", {}).get("active_classes")
+            has_keys = all(k in splits for k in ("pd_train", "pd_val", "pd_test"))
+            if has_keys and manifest_classes == expected_classes:
+                s_tr = set(splits["pd_train"])
+                s_va = set(splits["pd_val"])
+                s_te = set(splits["pd_test"])
+                if not (s_tr & s_va) and not (s_tr & s_te) and not (s_va & s_te):
+                    print(f"[INFO] Loaded persistent PlantDoc splits from {manifest_file}")
+                    print(
+                        f"       Split sizes: pd_train={len(splits['pd_train'])}, "
+                        f"pd_val={len(splits['pd_val'])}, pd_test={len(splits['pd_test'])} "
+                        f"({len(expected_classes)} classes)"
+                    )
+                    return splits
+                print(f"[WARN] PlantDoc manifest {manifest_file} has overlapping splits. Regenerating...")
+            else:
+                print(f"[WARN] PlantDoc manifest {manifest_file} schema/classes mismatch. Regenerating...")
+        except Exception as e:
+            print(f"[WARN] Failed reading PlantDoc manifest {manifest_file}: {e}. Regenerating...")
+
+    if not pd_path.is_dir():
+        raise FileNotFoundError(f"PlantDoc root directory does not exist: {pd_path}")
+
+    allowed_set = set(expected_classes)
+    valid_exts_lower = {ext.lower() for ext in VALID_EXTENSIONS}
+
+    direct_subdirs = sorted([p for p in pd_path.iterdir() if p.is_dir()], key=lambda p: p.name)
+    train_like_dirs = [d for d in direct_subdirs if d.name.lower() in ("train", "val", "validation")]
+    test_like_dirs = [d for d in direct_subdirs if d.name.lower() == "test"]
+    has_native_split = bool(train_like_dirs and test_like_dirs)
+
+    rng = random.Random(seed)
+    pd_train_paths: List[str] = []
+    pd_val_paths: List[str] = []
+    pd_test_paths: List[str] = []
+    per_class_counts: Dict[str, Dict[str, int]] = {}
+
+    if has_native_split:
+        train_by_class: Dict[str, List[str]] = {c: [] for c in expected_classes}
+        test_by_class: Dict[str, List[str]] = {c: [] for c in expected_classes}
+
+        for split_dir in train_like_dirs:
+            for folder in sorted([p for p in split_dir.iterdir() if p.is_dir()], key=lambda p: p.name):
+                canon = resolve_folder_to_canonical(folder.name, domain="pd")
+                if canon in allowed_set:
+                    imgs = sorted(
+                        p.relative_to(pd_path).as_posix()
+                        for p in folder.iterdir()
+                        if p.is_file() and p.suffix.lower() in valid_exts_lower
+                    )
+                    train_by_class[canon].extend(imgs)
+
+        for split_dir in test_like_dirs:
+            for folder in sorted([p for p in split_dir.iterdir() if p.is_dir()], key=lambda p: p.name):
+                canon = resolve_folder_to_canonical(folder.name, domain="pd")
+                if canon in allowed_set:
+                    imgs = sorted(
+                        p.relative_to(pd_path).as_posix()
+                        for p in folder.iterdir()
+                        if p.is_file() and p.suffix.lower() in valid_exts_lower
+                    )
+                    test_by_class[canon].extend(imgs)
+
+        for canon in expected_classes:
+            tr_c = sorted(train_by_class[canon])
+            te_c = sorted(test_by_class[canon])
+            total_c = len(tr_c) + len(te_c)
+
+            if total_c < 3:
+                if len(tr_c) == 1 and len(te_c) == 1:
+                    c_tr, c_va, c_te = tr_c, [], te_c
+                else:
+                    c_tr, c_va, c_te = _split_small_class(tr_c + te_c, rng)
+            elif len(te_c) > 0:
+                c_te = te_c
+                tr_shuffled = list(tr_c)
+                rng.shuffle(tr_shuffled)
+                if len(tr_shuffled) == 0:
+                    c_tr, c_va = [], []
+                elif len(tr_shuffled) == 1:
+                    c_tr, c_va = tr_shuffled, []
+                else:
+                    n_val = max(1, min(len(tr_shuffled) - 1, int(round(len(tr_shuffled) * val_ratio_from_train))))
+                    c_va = tr_shuffled[:n_val]
+                    c_tr = tr_shuffled[n_val:]
+            else:
+                # Rare case: N >= 3 in train/ but 0 in native test/
+                c_tr, c_va, c_te = _split_small_class(tr_c, rng, train_ratio=0.70, val_ratio=0.15)
+
+            pd_train_paths.extend(c_tr)
+            pd_val_paths.extend(c_va)
+            pd_test_paths.extend(c_te)
+            per_class_counts[canon] = {
+                "pd_train": len(c_tr),
+                "pd_val": len(c_va),
+                "pd_test": len(c_te),
+            }
+        layout_tag = "native_train_test"
+    else:
+        unified_by_class: Dict[str, List[str]] = {c: [] for c in expected_classes}
+        for folder in direct_subdirs:
+            if folder.name.lower() in ("train", "test", "val", "validation"):
+                subfolders = sorted([p for p in folder.iterdir() if p.is_dir()], key=lambda p: p.name)
+            else:
+                subfolders = [folder]
+            for sub in subfolders:
+                canon = resolve_folder_to_canonical(sub.name, domain="pd")
+                if canon in allowed_set:
+                    imgs = sorted(
+                        p.relative_to(pd_path).as_posix()
+                        for p in sub.iterdir()
+                        if p.is_file() and p.suffix.lower() in valid_exts_lower
+                    )
+                    unified_by_class[canon].extend(imgs)
+
+        for canon in expected_classes:
+            c_tr, c_va, c_te = _split_small_class(
+                unified_by_class[canon], rng, train_ratio=0.70, val_ratio=0.15
+            )
+            pd_train_paths.extend(c_tr)
+            pd_val_paths.extend(c_va)
+            pd_test_paths.extend(c_te)
+            per_class_counts[canon] = {
+                "pd_train": len(c_tr),
+                "pd_val": len(c_va),
+                "pd_test": len(c_te),
+            }
+        layout_tag = "unified"
+
+    total_found = len(pd_train_paths) + len(pd_val_paths) + len(pd_test_paths)
+    if total_found == 0:
+        raise RuntimeError(f"Cannot generate PlantDoc split: No valid samples found in {pd_path}")
+
+    # Guarantee zero overlap across splits
+    set_tr, set_va, set_te = set(pd_train_paths), set(pd_val_paths), set(pd_test_paths)
+    assert not (set_tr & set_va), "Data leakage detected between pd_train and pd_val!"
+    assert not (set_tr & set_te), "Data leakage detected between pd_train and pd_test!"
+    assert not (set_va & set_te), "Data leakage detected between pd_val and pd_test!"
+
+    rng.shuffle(pd_train_paths)
+    rng.shuffle(pd_val_paths)
+    rng.shuffle(pd_test_paths)
+
+    splits = {
+        "metadata": {
+            "source_dataset": "PlantDoc",
+            "layout": layout_tag,
+            "seed": seed,
+            "val_ratio_from_train": val_ratio_from_train,
+            "num_classes": len(expected_classes),
+            "active_classes": expected_classes,
+            "pd_train_samples": len(pd_train_paths),
+            "pd_val_samples": len(pd_val_paths),
+            "pd_test_samples": len(pd_test_paths),
+            "per_class_counts": per_class_counts,
+        },
+        "pd_train": pd_train_paths,
+        "pd_val": pd_val_paths,
+        "pd_test": pd_test_paths,
+    }
+
+    manifest_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(manifest_file, "w", encoding="utf-8") as f:
+        json.dump(splits, f, indent=2)
+
+    print(f"[SUCCESS] Saved persistent PlantDoc split manifest ({layout_tag}) to {manifest_file}")
+    print(f"          pd_train: {len(pd_train_paths)} | pd_val: {len(pd_val_paths)} | pd_test: {len(pd_test_paths)}")
+    return splits
+
+
 def create_stratified_split(
     dataset: MappedCropDataset,
     train_ratio: float = 0.70,
@@ -467,21 +771,38 @@ class CutMixMixupCollator:
 class SoftTargetCrossEntropy(nn.Module):
     """
     Cross-entropy loss supporting continuous probability distribution targets
-    (necessary for MixUp / CutMix soft target vectors).
+    (necessary for MixUp / CutMix soft target vectors) and optional class weights.
     """
-    def __init__(self):
+    def __init__(self, weight: Optional[torch.Tensor] = None):
         super().__init__()
+        if weight is not None:
+            self.register_buffer("weight", weight.float())
+        else:
+            self.weight = None
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         log_probs = F.log_softmax(logits, dim=-1)
-        loss = -(targets * log_probs).sum(dim=-1).mean()
+        if self.weight is not None:
+            w = self.weight.to(log_probs.device).unsqueeze(0)
+            loss = -(targets * log_probs * w).sum(dim=-1).mean()
+        else:
+            loss = -(targets * log_probs).sum(dim=-1).mean()
         return loss
+
+
+def _seed_worker(worker_id: int):
+    """Ensures deterministic NumPy/Python RNG inside each DataLoader worker."""
+    worker_seed = torch.initial_seed() % (2**32)
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
 
 
 def build_dataloaders(
     pv_dir: str = "data/PlantVillage",
     pd_dir: Optional[str] = "data/PlantDoc",
     split_manifest_path: Optional[str] = "data/dataset_splits.json",
+    pd_split_manifest_path: Optional[str] = "data/plantdoc_splits.json",
+    dataset_mode: str = "lab",
     batch_size: int = 32,
     num_workers: int = 4,
     img_size: int = 224,
@@ -489,79 +810,162 @@ def build_dataloaders(
     mixup_alpha: float = 0.8,
     cutmix_alpha: float = 1.0,
     heavy_aug: bool = False,
+    bg_aug_prob: float = 0.90,
     seed: int = 42,
 ) -> Dict[str, Any]:
     """
-    Builds data loaders for the full experimental pipeline with guaranteed persistent splits:
-    - train_loader: PlantVillage train split (with optional CutMix/MixUp)
-    - val_loader: PlantVillage validation split
-    - test_pv_loader: PlantVillage in-domain test split
-    - test_pd_loader: PlantDoc out-of-domain field target set (if pd_dir provided)
+    Builds data loaders for the experimental pipeline with guaranteed persistent splits:
+    - dataset_mode='lab': PlantVillage train/val/test_pv (default, unchanged)
+    - dataset_mode='bg_augmented_lab': PlantVillage train with SyntheticBackgroundReplacement
+    - dataset_mode='field': PlantDoc pd_train/pd_val/pd_test from plantdoc_splits.json
     """
-    pv_dir = os.path.expandvars(os.path.expanduser(pv_dir))
+    if dataset_mode not in ("lab", "field", "bg_augmented_lab"):
+        raise ValueError(f"Unsupported dataset_mode '{dataset_mode}'. Choose from ['lab', 'field', 'bg_augmented_lab'].")
+
+    pv_dir = os.path.expandvars(os.path.expanduser(pv_dir)) if pv_dir else ""
     pd_dir = os.path.expandvars(os.path.expanduser(pd_dir)) if pd_dir else None
 
-    if pd_dir and Path(pd_dir).exists():
-        active_classes = get_active_common_classes(pv_dir, pd_dir)
-        if not active_classes:
-            raise RuntimeError(
-                f"No overlapping classes with >0 samples found between '{pv_dir}' and '{pd_dir}'."
-            )
-    else:
-        active_classes = get_canonical_class_list()
+    active_classes = resolve_active_classes(
+        pv_dir=pv_dir,
+        pd_dir=pd_dir,
+        pv_manifest_path=split_manifest_path,
+    )
+    if not active_classes:
+        raise RuntimeError(
+            f"No overlapping classes with >0 samples resolved for pv_dir='{pv_dir}', pd_dir='{pd_dir}'."
+        )
 
     num_classes = len(active_classes)
-    
-    train_transform = get_transforms(img_size=img_size, is_training=True, heavy_aug=heavy_aug)
+    use_synthetic_bg = (dataset_mode == "bg_augmented_lab")
+    train_transform = get_transforms(
+        img_size=img_size,
+        is_training=True,
+        heavy_aug=heavy_aug,
+        use_synthetic_bg=use_synthetic_bg,
+        bg_aug_prob=bg_aug_prob,
+    )
     eval_transform = get_transforms(img_size=img_size, is_training=False)
 
-    if split_manifest_path:
-        splits = get_or_create_dataset_splits(
-            pv_dir=pv_dir,
-            manifest_path=split_manifest_path,
-            train_ratio=0.70,
-            val_ratio=0.15,
-            test_ratio=0.15,
+    pv_exists = bool(pv_dir) and Path(pv_dir).exists()
+    pd_exists = bool(pd_dir) and Path(pd_dir).exists()
+
+    test_pv_dataset = None
+    test_pd_dataset = None
+
+    if dataset_mode == "field":
+        if not pd_exists:
+            raise FileNotFoundError(f"PlantDoc directory required for dataset_mode='field', not found: {pd_dir}")
+        pd_splits = get_or_create_plantdoc_splits(
+            pd_dir=pd_dir,
+            manifest_path=pd_split_manifest_path or "data/plantdoc_splits.json",
             seed=seed,
             allowed_classes=active_classes,
         )
-        pv_train_dataset = MappedCropDataset(
-            pv_dir,
-            domain="pv",
+        train_dataset = MappedCropDataset(
+            pd_dir,
+            domain="pd",
             transform=train_transform,
             allowed_classes=active_classes,
-            samples_file_list=splits["train"],
+            samples_file_list=pd_splits["pd_train"],
         )
-        pv_val_dataset = MappedCropDataset(
-            pv_dir,
-            domain="pv",
+        val_dataset = MappedCropDataset(
+            pd_dir,
+            domain="pd",
             transform=eval_transform,
             allowed_classes=active_classes,
-            samples_file_list=splits["val"],
+            samples_file_list=pd_splits["pd_val"],
         )
-        pv_test_dataset = MappedCropDataset(
-            pv_dir,
-            domain="pv",
+        test_pd_dataset = MappedCropDataset(
+            pd_dir,
+            domain="pd",
             transform=eval_transform,
             allowed_classes=active_classes,
-            samples_file_list=splits["test_pv"],
+            samples_file_list=pd_splits["pd_test"],
         )
+        if pv_exists and split_manifest_path:
+            pv_splits = get_or_create_dataset_splits(
+                pv_dir=pv_dir,
+                manifest_path=split_manifest_path,
+                seed=seed,
+                allowed_classes=active_classes,
+            )
+            test_pv_dataset = MappedCropDataset(
+                pv_dir,
+                domain="pv",
+                transform=eval_transform,
+                allowed_classes=active_classes,
+                samples_file_list=pv_splits["test_pv"],
+            )
     else:
-        # Fallback to in-memory subset splitting
-        pv_train_dataset_full = MappedCropDataset(
-            pv_dir, domain="pv", transform=train_transform, allowed_classes=active_classes
-        )
-        pv_eval_dataset_full = MappedCropDataset(
-            pv_dir, domain="pv", transform=eval_transform, allowed_classes=active_classes
-        )
-        
-        pv_train_dataset, _, _ = create_stratified_split(
-            pv_train_dataset_full, train_ratio=0.70, val_ratio=0.15, test_ratio=0.15, seed=seed
-        )
-        _, pv_val_dataset, pv_test_dataset = create_stratified_split(
-            pv_eval_dataset_full, train_ratio=0.70, val_ratio=0.15, test_ratio=0.15, seed=seed
-        )
-    
+        if not pv_exists:
+            raise FileNotFoundError(f"PlantVillage directory required for dataset_mode='{dataset_mode}', not found: {pv_dir}")
+
+        if split_manifest_path:
+            splits = get_or_create_dataset_splits(
+                pv_dir=pv_dir,
+                manifest_path=split_manifest_path,
+                train_ratio=0.70,
+                val_ratio=0.15,
+                test_ratio=0.15,
+                seed=seed,
+                allowed_classes=active_classes,
+            )
+            train_dataset = MappedCropDataset(
+                pv_dir,
+                domain="pv",
+                transform=train_transform,
+                allowed_classes=active_classes,
+                samples_file_list=splits["train"],
+            )
+            val_dataset = MappedCropDataset(
+                pv_dir,
+                domain="pv",
+                transform=eval_transform,
+                allowed_classes=active_classes,
+                samples_file_list=splits["val"],
+            )
+            test_pv_dataset = MappedCropDataset(
+                pv_dir,
+                domain="pv",
+                transform=eval_transform,
+                allowed_classes=active_classes,
+                samples_file_list=splits["test_pv"],
+            )
+        else:
+            # Fallback to in-memory subset splitting
+            pv_train_dataset_full = MappedCropDataset(
+                pv_dir, domain="pv", transform=train_transform, allowed_classes=active_classes
+            )
+            pv_eval_dataset_full = MappedCropDataset(
+                pv_dir, domain="pv", transform=eval_transform, allowed_classes=active_classes
+            )
+            train_dataset, _, _ = create_stratified_split(
+                pv_train_dataset_full, train_ratio=0.70, val_ratio=0.15, test_ratio=0.15, seed=seed
+            )
+            _, val_dataset, test_pv_dataset = create_stratified_split(
+                pv_eval_dataset_full, train_ratio=0.70, val_ratio=0.15, test_ratio=0.15, seed=seed
+            )
+
+        if pd_exists:
+            if pd_split_manifest_path:
+                pd_splits = get_or_create_plantdoc_splits(
+                    pd_dir=pd_dir,
+                    manifest_path=pd_split_manifest_path,
+                    seed=seed,
+                    allowed_classes=active_classes,
+                )
+                test_pd_dataset = MappedCropDataset(
+                    pd_dir,
+                    domain="pd",
+                    transform=eval_transform,
+                    allowed_classes=active_classes,
+                    samples_file_list=pd_splits["pd_test"],
+                )
+            else:
+                test_pd_dataset = MappedCropDataset(
+                    pd_dir, domain="pd", transform=eval_transform, allowed_classes=active_classes
+                )
+
     # Setup collation for CutMix/MixUp
     if use_cutmix_mixup:
         collate_fn = CutMixMixupCollator(
@@ -573,76 +977,111 @@ def build_dataloaders(
         )
     else:
         collate_fn = None
-        
+
+    # Batch-size safeguard: drop_last=True when >= 1 full batch exists, else False
+    train_drop_last = len(train_dataset) >= batch_size
+    loader_gen = torch.Generator()
+    loader_gen.manual_seed(seed)
+
     train_loader = DataLoader(
-        pv_train_dataset,
+        train_dataset,
         batch_size=batch_size,
         shuffle=True,
         num_workers=num_workers,
         pin_memory=torch.cuda.is_available(),
         collate_fn=collate_fn,
-        drop_last=True,
+        drop_last=train_drop_last,
+        worker_init_fn=_seed_worker,
+        generator=loader_gen,
     )
-    
+
     val_loader = DataLoader(
-        pv_val_dataset,
+        val_dataset,
         batch_size=batch_size,
         shuffle=False,
         num_workers=num_workers,
         pin_memory=torch.cuda.is_available(),
         drop_last=False,
     )
-    
-    test_pv_loader = DataLoader(
-        pv_test_dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=torch.cuda.is_available(),
-        drop_last=False,
-    )
-    
-    test_pd_loader = None
-    if pd_dir and Path(pd_dir).exists():
-        pd_dataset = MappedCropDataset(
-            pd_dir, domain="pd", transform=eval_transform, allowed_classes=active_classes
-        )
-        test_pd_loader = DataLoader(
-            pd_dataset,
+
+    test_pv_loader = None
+    if test_pv_dataset is not None:
+        test_pv_loader = DataLoader(
+            test_pv_dataset,
             batch_size=batch_size,
             shuffle=False,
             num_workers=num_workers,
             pin_memory=torch.cuda.is_available(),
             drop_last=False,
         )
-        print(f"[INFO] Loaded PlantDoc Target field dataset: {len(pd_dataset)} images.")
+
+    test_pd_loader = None
+    if test_pd_dataset is not None:
+        test_pd_loader = DataLoader(
+            test_pd_dataset,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=num_workers,
+            pin_memory=torch.cuda.is_available(),
+            drop_last=False,
+        )
+        print(f"[INFO] Loaded PlantDoc target split: {len(test_pd_dataset)} images.")
     else:
         print("[WARN] PlantDoc target directory not provided or not found.")
 
-    print(f"[INFO] Loaded PlantVillage Source splits: Train={len(pv_train_dataset)}, Val={len(pv_val_dataset)}, Test={len(pv_test_dataset)}")
+    print(
+        f"[INFO] Dataset Mode '{dataset_mode}': Train={len(train_dataset)}, "
+        f"Val={len(val_dataset)}, Test_PV={len(test_pv_dataset) if test_pv_dataset is not None else 0}, "
+        f"Test_PD={len(test_pd_dataset) if test_pd_dataset is not None else 0}"
+    )
     print(f"[INFO] Classes aligned: {num_classes} active classes.")
-    
+
     return {
         "train_loader": train_loader,
         "val_loader": val_loader,
         "test_pv_loader": test_pv_loader,
         "test_pd_loader": test_pd_loader,
+        "train_dataset": train_dataset,
         "num_classes": num_classes,
         "class_names": active_classes,
+        "dataset_mode": dataset_mode,
     }
 
 
 if __name__ == "__main__":
-    print("Testing CutMixMixupCollator on synthetic dummy batch...")
-    num_classes = 29
-    collator = CutMixMixupCollator(num_classes=num_classes, mixup_alpha=0.8, cutmix_alpha=1.0)
-    dummy_batch = [(torch.randn(3, 224, 224), i % num_classes) for i in range(8)]
-    imgs, targets = collator(dummy_batch)
-    print(f"Batch images shape:  {imgs.shape} (Expected: [8, 3, 224, 224])")
-    print(f"Batch targets shape: {targets.shape} (Expected: [8, {num_classes}])")
-    print(f"Target probabilities sum check: {targets.sum(dim=-1).numpy()}")
-    loss_fn = SoftTargetCrossEntropy()
-    dummy_logits = torch.randn(8, num_classes)
-    loss = loss_fn(dummy_logits, targets)
-    print(f"Computed SoftTargetCrossEntropy loss: {loss.item():.4f}")
-    print("dataset.py unit test passed successfully!")
+    parser = argparse.ArgumentParser(description="Dataset utilities and PlantDoc split generator.")
+    parser.add_argument("--make_pd_splits", "--make-pd-splits", action="store_true", help="Create data/plantdoc_splits.json")
+    parser.add_argument("--pv_dir", "--pv-dir", type=str, default="data/PlantVillage", help="PlantVillage directory")
+    parser.add_argument("--pd_dir", "--pd-dir", type=str, default="data/PlantDoc", help="PlantDoc directory")
+    parser.add_argument("--pv_split_manifest", "--pv-split-manifest", type=str, default="data/dataset_splits.json")
+    parser.add_argument("--pd_split_manifest", "--pd-split-manifest", type=str, default="data/plantdoc_splits.json")
+    parser.add_argument("--force", action="store_true", help="Force regeneration of PlantDoc split manifest")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    if args.make_pd_splits:
+        active = resolve_active_classes(
+            pv_dir=args.pv_dir,
+            pd_dir=args.pd_dir,
+            pv_manifest_path=args.pv_split_manifest,
+        )
+        get_or_create_plantdoc_splits(
+            pd_dir=args.pd_dir,
+            manifest_path=args.pd_split_manifest,
+            seed=args.seed,
+            allowed_classes=active,
+            force_recreate=args.force,
+        )
+    else:
+        print("Testing CutMixMixupCollator on synthetic dummy batch...")
+        num_classes = 13
+        collator = CutMixMixupCollator(num_classes=num_classes, mixup_alpha=0.8, cutmix_alpha=1.0)
+        dummy_batch = [(torch.randn(3, 224, 224), i % num_classes) for i in range(7)]  # odd batch size check
+        imgs, targets = collator(dummy_batch)
+        print(f"Batch images shape:  {imgs.shape} (Expected: [7, 3, 224, 224])")
+        print(f"Batch targets shape: {targets.shape} (Expected: [7, {num_classes}])")
+        loss_fn = SoftTargetCrossEntropy()
+        dummy_logits = torch.randn(7, num_classes)
+        loss = loss_fn(dummy_logits, targets)
+        print(f"Computed SoftTargetCrossEntropy loss: {loss.item():.4f}")
+        print("dataset.py unit test passed successfully!")
