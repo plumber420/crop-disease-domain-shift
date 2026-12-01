@@ -86,7 +86,6 @@ def get_transforms(
                 transforms.RandomHorizontalFlip(p=0.5),
                 transforms.RandomVerticalFlip(p=0.3),
                 transforms.RandomResizedCrop(img_size, scale=(0.68, 0.82), ratio=(0.90, 1.10)),
-                ,
             ]
         else:
             transform_list = [
