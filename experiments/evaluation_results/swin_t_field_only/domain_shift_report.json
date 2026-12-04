@@ -1,0 +1,213 @@
+{
+    "model_architecture": "swin_t",
+    "checkpoint_path": "/vsc-hard-mounts/leuven-data/393/vsc39394/crop-disease-domain-shift/experiments/outputs/swin_t_field_only/checkpoints/best_checkpoint.pt",
+    "source_domain": {
+        "dataset": "PlantVillage",
+        "accuracy": 0.3933170901496693,
+        "macro_f1": 0.33813005987276223,
+        "weighted_f1": 0.3816301474564331,
+        "macro_precision": 0.3874716471477476,
+        "macro_recall": 0.4033711655443545,
+        "total_samples": 2873,
+        "per_class": {
+            "bell_pepper_bacterial_spot": {
+                "class_id": 0,
+                "precision": 0.42244224422442245,
+                "recall": 0.847682119205298,
+                "f1": 0.5638766519823789,
+                "support": 151
+            },
+            "bell_pepper_healthy": {
+                "class_id": 1,
+                "precision": 0.9230769230769231,
+                "recall": 0.26905829596412556,
+                "f1": 0.4166666666666667,
+                "support": 223
+            },
+            "potato_early_blight": {
+                "class_id": 2,
+                "precision": 0.2948717948717949,
+                "recall": 0.46,
+                "f1": 0.359375,
+                "support": 150
+            },
+            "potato_late_blight": {
+                "class_id": 3,
+                "precision": 0.19444444444444445,
+                "recall": 0.7,
+                "f1": 0.30434782608695654,
+                "support": 150
+            },
+            "tomato_bacterial_spot": {
+                "class_id": 4,
+                "precision": 0.25413223140495866,
+                "recall": 0.384375,
+                "f1": 0.30597014925373134,
+                "support": 320
+            },
+            "tomato_early_blight": {
+                "class_id": 5,
+                "precision": 0.3333333333333333,
+                "recall": 0.16,
+                "f1": 0.21621621621621623,
+                "support": 150
+            },
+            "tomato_healthy": {
+                "class_id": 6,
+                "precision": 0.0,
+                "recall": 0.0,
+                "f1": 0.0,
+                "support": 240
+            },
+            "tomato_late_blight": {
+                "class_id": 7,
+                "precision": 0.8217054263565892,
+                "recall": 0.3693379790940767,
+                "f1": 0.5096153846153846,
+                "support": 287
+            },
+            "tomato_leaf_mold": {
+                "class_id": 8,
+                "precision": 0.2826086956521739,
+                "recall": 0.2708333333333333,
+                "f1": 0.2765957446808511,
+                "support": 144
+            },
+            "tomato_mosaic_virus": {
+                "class_id": 9,
+                "precision": 0.1532258064516129,
+                "recall": 0.6666666666666666,
+                "f1": 0.24918032786885247,
+                "support": 57
+            },
+            "tomato_septoria_leaf_spot": {
+                "class_id": 10,
+                "precision": 0.36046511627906974,
+                "recall": 0.46441947565543074,
+                "f1": 0.40589198036006546,
+                "support": 267
+            },
+            "tomato_spider_mites": {
+                "class_id": 11,
+                "precision": 0.0,
+                "recall": 0.0,
+                "f1": 0.0,
+                "support": 252
+            },
+            "tomato_yellow_leaf_curl_virus": {
+                "class_id": 12,
+                "precision": 0.9968253968253968,
+                "recall": 0.6514522821576764,
+                "f1": 0.7879548306148055,
+                "support": 482
+            }
+        }
+    },
+    "target_domain": {
+        "dataset": "PlantDoc",
+        "accuracy": 0.5798319327731093,
+        "macro_f1": 0.5818283415516712,
+        "weighted_f1": 0.5681610128570768,
+        "macro_precision": 0.629432960202191,
+        "macro_recall": 0.5998778998778999,
+        "total_samples": 119,
+        "per_class": {
+            "bell_pepper_bacterial_spot": {
+                "class_id": 0,
+                "precision": 0.6,
+                "recall": 0.6666666666666666,
+                "f1": 0.631578947368421,
+                "support": 9
+            },
+            "bell_pepper_healthy": {
+                "class_id": 1,
+                "precision": 0.8571428571428571,
+                "recall": 0.75,
+                "f1": 0.8,
+                "support": 8
+            },
+            "potato_early_blight": {
+                "class_id": 2,
+                "precision": 0.5,
+                "recall": 0.14285714285714285,
+                "f1": 0.2222222222222222,
+                "support": 14
+            },
+            "potato_late_blight": {
+                "class_id": 3,
+                "precision": 0.2222222222222222,
+                "recall": 0.5,
+                "f1": 0.3076923076923077,
+                "support": 8
+            },
+            "tomato_bacterial_spot": {
+                "class_id": 4,
+                "precision": 0.45454545454545453,
+                "recall": 0.5555555555555556,
+                "f1": 0.5,
+                "support": 9
+            },
+            "tomato_early_blight": {
+                "class_id": 5,
+                "precision": 0.8181818181818182,
+                "recall": 1.0,
+                "f1": 0.9,
+                "support": 9
+            },
+            "tomato_healthy": {
+                "class_id": 6,
+                "precision": 0.6666666666666666,
+                "recall": 0.25,
+                "f1": 0.36363636363636365,
+                "support": 8
+            },
+            "tomato_late_blight": {
+                "class_id": 7,
+                "precision": 0.6153846153846154,
+                "recall": 0.8,
+                "f1": 0.6956521739130435,
+                "support": 10
+            },
+            "tomato_leaf_mold": {
+                "class_id": 8,
+                "precision": 0.18181818181818182,
+                "recall": 0.3333333333333333,
+                "f1": 0.23529411764705882,
+                "support": 6
+            },
+            "tomato_mosaic_virus": {
+                "class_id": 9,
+                "precision": 0.6666666666666666,
+                "recall": 0.2,
+                "f1": 0.3076923076923077,
+                "support": 10
+            },
+            "tomato_septoria_leaf_spot": {
+                "class_id": 10,
+                "precision": 0.6666666666666666,
+                "recall": 0.6666666666666666,
+                "f1": 0.6666666666666666,
+                "support": 12
+            },
+            "tomato_spider_mites": {
+                "class_id": 11,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0,
+                "support": 1
+            },
+            "tomato_yellow_leaf_curl_virus": {
+                "class_id": 12,
+                "precision": 0.9333333333333333,
+                "recall": 0.9333333333333333,
+                "f1": 0.9333333333333333,
+                "support": 15
+            }
+        }
+    },
+    "domain_shift_analysis": {
+        "delta_accuracy": -0.18651484262343998,
+        "delta_macro_f1": -0.24369828167890895,
+        "f1_retention_percentage": 172.07235043539524
+    }
+}

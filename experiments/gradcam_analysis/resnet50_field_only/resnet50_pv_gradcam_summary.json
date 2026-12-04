@@ -1,0 +1,24 @@
+{
+    "model_name": "resnet50",
+    "domain": "pv",
+    "domain_label": "PlantVillage (Lab)",
+    "sample_count": 100,
+    "metrics": {
+        "center_focus_ratio": {
+            "mean": 0.8907849089975567,
+            "std": 0.055587090490795764
+        },
+        "border_shortcut_ratio": {
+            "mean": 0.1092150846935917,
+            "std": 0.05558708403208529
+        },
+        "focal_concentration": {
+            "mean": 0.49765950445045626,
+            "std": 0.09840924601404827
+        },
+        "spatial_entropy": {
+            "mean": 0.9065264361426901,
+            "std": 0.02144593553077004
+        }
+    }
+}

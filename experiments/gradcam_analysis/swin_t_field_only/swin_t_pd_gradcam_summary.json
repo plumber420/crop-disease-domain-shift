@@ -1,0 +1,24 @@
+{
+    "model_name": "swin_t",
+    "domain": "pd",
+    "domain_label": "PlantDoc (Field)",
+    "sample_count": 100,
+    "metrics": {
+        "center_focus_ratio": {
+            "mean": 0.676735170900906,
+            "std": 0.09372118036172404
+        },
+        "border_shortcut_ratio": {
+            "mean": 0.32326483278455015,
+            "std": 0.09372119673509625
+        },
+        "focal_concentration": {
+            "mean": 0.22845869578508185,
+            "std": 0.035031636310702476
+        },
+        "spatial_entropy": {
+            "mean": 0.9717412370696047,
+            "std": 0.010661296410564736
+        }
+    }
+}

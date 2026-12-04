@@ -1,0 +1,24 @@
+{
+    "model_name": "swin_t",
+    "domain": "pv",
+    "domain_label": "PlantVillage (Lab)",
+    "sample_count": 100,
+    "metrics": {
+        "center_focus_ratio": {
+            "mean": 0.650146437590815,
+            "std": 0.11079358611154932
+        },
+        "border_shortcut_ratio": {
+            "mean": 0.34985355972861276,
+            "std": 0.11079358614891241
+        },
+        "focal_concentration": {
+            "mean": 0.23287219863645472,
+            "std": 0.03703428910656668
+        },
+        "spatial_entropy": {
+            "mean": 0.972043013569336,
+            "std": 0.011833332465338579
+        }
+    }
+}
